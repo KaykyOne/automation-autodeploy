@@ -22,10 +22,10 @@ Crie `deploy.config.json` na raiz do projeto:
 ```json
 {
   "name": "project-botchat",
-  "host": "191.252.219.220",
-  "user": "root",
+  "host": "122.122.122.122",
+  "user": "user",
   "port": 22,
-  "privateKey": "~/.ssh/id_ed25519",
+  "privateKey": "~/.ssh/id",
   "localPath": ".",
   "remotePath": "/var/www/project-botchat",
   "runtime": "docker",
