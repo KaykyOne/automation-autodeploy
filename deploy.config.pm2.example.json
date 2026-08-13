@@ -1,0 +1,31 @@
+{
+  "name": "botzinho",
+  "host": "123.123.123.123",
+  "user": "root",
+  "port": 22,
+  "privateKey": "~/.ssh/id_ed25519",
+  "localPath": ".",
+  "remotePath": "/var/www/botzinho",
+  "runtime": "pm2",
+  "ignore": [
+    "node_modules",
+    ".git",
+    ".next",
+    "dist"
+  ],
+  "commands": { "build": [
+    "npm ci",
+    "npm run build"
+  ] },
+  "pm2": {
+    "name": "botzinho",
+    "script": "dist/index.js"
+  },
+  "health": {
+    "url": "http://127.0.0.1:3000/health",
+    "timeout": 30000,
+    "interval": 2000
+  },
+  "sharedFiles": [".env"],
+  "releases": { "keep": 5 }
+}
