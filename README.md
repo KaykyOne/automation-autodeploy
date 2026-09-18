@@ -31,7 +31,7 @@ Crie `deploy.config.json` na raiz do projeto:
   "runtime": "docker",
   "ignore": ["node_modules", ".git", ".next", "dist", ".env", ".env.*"],
   "commands": { "build": [] },
-  "docker": { "projectName": "project-botchat", "composeFile": "docker-compose.yml" },
+  "docker": { "projectName": "project-botchat", "composeFile": "docker-compose.yml", "build": true, "force": false },
   "health": { "url": "http://127.0.0.1:3002/status", "timeout": 30000, "interval": 2000 },
   "releases": { "keep": 5 }
 }
@@ -62,4 +62,4 @@ No primeiro deploy, todos os arquivos são tratados como adicionados. Sem mudan�
 
 ## Runtime
 
-Para PM2, informe `pm2.script` (ou `pm2.restartCommand`). Para Docker, informe `docker.projectName` e opcionalmente `docker.composeFile`. O comando Docker e o PM2 executam a partir de `current`, portanto o rollback usa a release anterior corretamente.
+Para PM2, informe `pm2.script` (ou `pm2.restartCommand`). Para Docker, informe `docker.projectName` e opcionalmente `docker.composeFile`. Defina `docker.force: true` para reconstruir todas as imagens sem usar cache: a CLI executará `docker compose build --no-cache` antes de `docker compose up -d`. O comando Docker e o PM2 executam a partir de `current`, portanto o rollback usa a release anterior corretamente.

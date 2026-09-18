@@ -15,7 +15,8 @@
   "docker": {
     "projectName": "meu-projeto",
     "composeFile": "docker-compose.yml",
-    "build": true
+    "build": true,
+    "force": false
   },
   "health": {
     "url": "http://127.0.0.1:3000/health",

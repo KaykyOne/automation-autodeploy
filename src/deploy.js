@@ -14,9 +14,21 @@ function assertInside(base, target) {
   if (!normalizedTarget.startsWith(`${normalizedBase}/`)) throw new Error(`Caminho remoto fora do projeto bloqueado: ${target}`);
   return normalizedTarget;
 }
+export function validateRelativeFile(file) {
+  if (typeof file !== 'string' || !file || file.includes('\0') || path.posix.isAbsolute(file)) {
+    throw new Error(`Caminho de arquivo inv\u00e1lido: ${file}`);
+  }
+
+  // `..` s\u00f3 \u00e9 traversal quando \u00e9 um segmento inteiro. Nomes do Next.js como
+  // `[...category]` cont\u00eam dois pontos, mas s\u00e3o nomes literais v\u00e1lidos.
+  const segments = file.replaceAll('\\', '/').split('/');
+  if (segments.some((segment) => segment === '.' || segment === '..' || segment === '')) {
+    throw new Error(`Caminho de arquivo inv\u00e1lido: ${file}`);
+  }
+  return file.replaceAll('\\', '/');
+}
 function filePath(release, file) {
-  if (!file || file.includes('..') || path.posix.isAbsolute(file)) throw new Error(`Caminho de arquivo inv\u00e1lido: ${file}`);
-  return assertInside(release, path.posix.join(release, file));
+  return assertInside(release, path.posix.join(release, validateRelativeFile(file)));
 }
 function isEnvFile(file) { return path.posix.basename(file).startsWith('.env'); }
 function withoutEnv(manifest) {
@@ -45,7 +57,11 @@ function runtimeCommand(config) {
     return `pm2 describe ${quote(name)} >/dev/null 2>&1 && pm2 restart ${quote(name)} || pm2 start ${quote(config.pm2.script)} --name ${quote(name)}`;
   }
   const project = config.docker.projectName ?? config.name.replace(/[^a-zA-Z0-9_-]/g, '-');
-  return `docker compose -p ${quote(project)}${config.docker.composeFile ? ` -f ${quote(config.docker.composeFile)}` : ''} up -d${config.docker.build === false ? '' : ' --build'}`;
+  const compose = `docker compose -p ${quote(project)}${config.docker.composeFile ? ` -f ${quote(config.docker.composeFile)}` : ''}`;
+  // `up` não oferece --no-cache. No modo force, o build precisa ocorrer
+  // separadamente antes de subir os containers.
+  if (config.docker.force) return `${compose} build --no-cache && ${compose} up -d`;
+  return `${compose} up -d${config.docker.build === false ? '' : ' --build'}`;
 }
 async function healthCheck(client, config, current) {
   if (!config.healthCheck) return;

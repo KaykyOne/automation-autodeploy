@@ -62,6 +62,10 @@ export function loadConfig(cwd) {
     throw new Error('Para PM2, defina pm2.script ou pm2.restartCommand.');
   }
 
+  if (config.runtime === 'docker' && config.docker?.force !== undefined && typeof config.docker.force !== 'boolean') {
+    throw new Error('docker.force deve ser true ou false.');
+  }
+
   const healthCheck = config.healthCheck ?? config.health ?? null;
   if (healthCheck && !healthCheck.url && !healthCheck.command) {
     throw new Error('healthCheck precisa de url ou command.');

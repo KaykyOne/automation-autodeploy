@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { diffManifests } from '../src/diff.js';
 import { createManifest } from '../src/scanner.js';
+import { validateRelativeFile } from '../src/deploy.js';
 
 test('classifica arquivos adicionados, modificados, removidos e inalterados', () => {
   const previous = {
@@ -34,4 +35,24 @@ test('scanner cria manifest SHA-256 e respeita ignore', async (t) => {
   assert.deepEqual(Object.keys(manifest), ['src/index.js']);
   assert.equal(manifest['src/index.js'].size, 14);
   assert.match(manifest['src/index.js'].hash, /^[a-f0-9]{64}$/);
+});
+
+test('scanner preserva segmentos de rota do Next.js', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'autodeploy-next-routes-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const route = path.join(root, 'apps', 'storefront', 'src', '[countryCode]', '(main)', 'categories', '[...category]');
+  await fs.mkdir(route, { recursive: true });
+  await fs.writeFile(path.join(route, 'page.tsx'), 'export default function Page() {}');
+
+  const manifest = await createManifest(root, ['node_modules', '.next']);
+  assert.deepEqual(Object.keys(manifest), [
+    'apps/storefront/src/[countryCode]/(main)/categories/[...category]/page.tsx'
+  ]);
+});
+
+test('validação rejeita traversal sem rejeitar nomes literais do Next.js', () => {
+  assert.equal(validateRelativeFile('[...category]/page.tsx'), '[...category]/page.tsx');
+  assert.equal(validateRelativeFile('(main)/[countryCode]/page.tsx'), '(main)/[countryCode]/page.tsx');
+  assert.throws(() => validateRelativeFile('../secret.txt'), /Caminho de arquivo/);
+  assert.throws(() => validateRelativeFile('routes/../../secret.txt'), /Caminho de arquivo/);
 });
