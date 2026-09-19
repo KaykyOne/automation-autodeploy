@@ -36,6 +36,36 @@ function validateIdentity(value, field) {
   }
 }
 
+function validatePersistentPath(value) {
+  if (typeof value !== 'string' || !value || path.posix.isAbsolute(value)) {
+    throw new Error('persistentPaths deve conter somente nomes relativos na raiz da release.');
+  }
+  const normalized = value.replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/$/, '');
+  if (!normalized || normalized === '.' || normalized.includes('/') || normalized.split('/').some((part) => part === '.' || part === '..' || !part)) {
+    throw new Error(`persistentPaths contém nome inválido: ${value}`);
+  }
+  return normalized;
+}
+
+function validateDockerEnvFile(value, remotePath) {
+  if (typeof value !== 'string' || !value.startsWith('/')) {
+    throw new Error('docker.envFile deve ser um caminho absoluto dentro de remotePath.');
+  }
+  const normalized = path.posix.normalize(value);
+  if (normalized !== value || !normalized.startsWith(`${remotePath}/`)) {
+    throw new Error('docker.envFile deve permanecer dentro de remotePath e não pode conter traversal.');
+  }
+  return normalized;
+}
+
+function validateRequiredEnv(value) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.some((name) => typeof name !== 'string' || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(name))) {
+    throw new Error('docker.requiredEnv deve ser uma lista de nomes de variáveis válidos.');
+  }
+  return [...new Set(value)];
+}
+
 export function loadConfig(cwd) {
   const configPath = path.join(cwd, 'deploy.config.json');
 
@@ -66,6 +96,15 @@ export function loadConfig(cwd) {
     throw new Error('docker.force deve ser true ou false.');
   }
 
+  const remotePath = config.remotePath.replace(/\/$/, '');
+  const docker = config.docker ?? {};
+  const dockerEnvFile = docker.envFile === undefined ? undefined : validateDockerEnvFile(docker.envFile, remotePath);
+  const requiredEnv = validateRequiredEnv(docker.requiredEnv);
+  if (config.persistentPaths !== undefined && !Array.isArray(config.persistentPaths)) {
+    throw new Error('persistentPaths deve ser uma lista de nomes de diretórios.');
+  }
+  const persistentPaths = [...new Set((config.persistentPaths ?? []).map(validatePersistentPath))];
+
   const healthCheck = config.healthCheck ?? config.health ?? null;
   if (healthCheck && !healthCheck.url && !healthCheck.command) {
     throw new Error('healthCheck precisa de url ou command.');
@@ -77,16 +116,17 @@ export function loadConfig(cwd) {
     user: config.user,
     port: Number(config.port ?? 22),
     localPath: config.localPath ?? '.',
-    remotePath: config.remotePath.replace(/\/$/, ''),
+    remotePath,
     runtime: config.runtime,
-    ignore: [...new Set([...DEFAULT_IGNORE, ...(config.ignore ?? [])])],
+    ignore: [...new Set([...DEFAULT_IGNORE, ...persistentPaths, ...(config.ignore ?? [])])],
     // V3 aceita commands.build; afterUpload continua funcionando para configs V2.
     afterUpload: config.commands?.build ?? config.afterUpload ?? [],
     pm2: config.pm2 ?? {},
-    docker: config.docker ?? {},
+    docker: { ...docker, ...(dockerEnvFile === undefined ? {} : { envFile: dockerEnvFile }), requiredEnv },
     healthCheck,
     keepReleases: Math.max(2, Number(config.releases?.keep ?? config.keepReleases ?? 5)),
     sharedFiles: config.sharedFiles ?? ['.env'],
+    persistentPaths,
     privateKey: config.privateKey,
     uploadConcurrency: Math.min(5, Math.max(1, Number(config.uploadConcurrency ?? 4)))
   };

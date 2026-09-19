@@ -1,6 +1,6 @@
 {
   "name": "simple-ssh-autodeploy",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "CLI multiplataforma para deploy incremental via SSH/SFTP com releases e rollback",
   "type": "module",
   "bin": {

@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import { loadConfig } from '../src/config.js';
-import { deploy } from '../src/deploy.js';
+import { deploy, restart } from '../src/deploy.js';
 import { createInterface } from 'node:readline/promises';
 import { stdin as input, stdout as output } from 'node:process';
 
@@ -17,11 +17,14 @@ Uso:
   autodeploy deploy
   autodeploy deploy --dry-run
   autodeploy deploy --include-env
+  autodeploy restart
   autodeploy help
 
 Fluxo:
   manifest SHA-256 -> SFTP incremental -> build -> ativa current -> restart -> health check
   se restart/health falhar -> rollback automático
+
+  restart reinicia a release ativa sem enviar arquivos.
 
 Configuração:
   Crie deploy.config.json na raiz do projeto.
@@ -46,6 +49,9 @@ try {
     const includeEnv = await askIncludeEnv();
     console.log(includeEnv ? '→ Arquivos .env serão enviados nesta execução.' : '→ Arquivos .env continuarão protegidos/ignorados.');
     await deploy(config, { dryRun, includeEnv });
+  } else if (command === 'restart') {
+    const config = loadConfig(process.cwd());
+    await restart(config);
   } else {
     help();
   }

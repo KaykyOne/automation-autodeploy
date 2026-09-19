@@ -6,6 +6,7 @@ import path from 'node:path';
 import { diffManifests } from '../src/diff.js';
 import { createManifest } from '../src/scanner.js';
 import { validateRelativeFile } from '../src/deploy.js';
+import { loadConfig } from '../src/config.js';
 
 test('classifica arquivos adicionados, modificados, removidos e inalterados', () => {
   const previous = {
@@ -55,4 +56,34 @@ test('validação rejeita traversal sem rejeitar nomes literais do Next.js', () 
   assert.equal(validateRelativeFile('(main)/[countryCode]/page.tsx'), '(main)/[countryCode]/page.tsx');
   assert.throws(() => validateRelativeFile('../secret.txt'), /Caminho de arquivo/);
   assert.throws(() => validateRelativeFile('routes/../../secret.txt'), /Caminho de arquivo/);
+});
+
+test('configura .env persistente do Docker e nunca inclui data nas releases', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'autodeploy-config-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'deploy.config.json'), JSON.stringify({
+    name: '99-scrapper', host: 'example.test', user: 'deploy', remotePath: '/opt/apps/99-scrapper', runtime: 'docker',
+    persistentPaths: ['data'],
+    docker: {
+      envFile: '/opt/apps/99-scrapper/.env',
+      requiredEnv: ['POSTGRES_PASSWORD', 'POSTGRES_USER', 'POSTGRES_DB', 'POSTGRES_HOST_PORT', 'APP_DATA_DIR']
+    }
+  }));
+
+  const config = loadConfig(root);
+  assert.equal(config.docker.envFile, '/opt/apps/99-scrapper/.env');
+  assert.deepEqual(config.docker.requiredEnv, ['POSTGRES_PASSWORD', 'POSTGRES_USER', 'POSTGRES_DB', 'POSTGRES_HOST_PORT', 'APP_DATA_DIR']);
+  assert.deepEqual(config.persistentPaths, ['data']);
+  assert.ok(config.ignore.includes('data'));
+});
+
+test('rejeita .env Docker fora do diretório remoto', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'autodeploy-config-invalid-'));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  await fs.writeFile(path.join(root, 'deploy.config.json'), JSON.stringify({
+    host: 'example.test', user: 'deploy', remotePath: '/opt/apps/99-scrapper', runtime: 'docker',
+    docker: { envFile: '/etc/environment' }
+  }));
+
+  assert.throws(() => loadConfig(root), /docker\.envFile/);
 });

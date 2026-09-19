@@ -1,0 +1,33 @@
+{
+  "name": "99-scrapper",
+  "host": "SEU_IP",
+  "user": "SEU_USUARIO",
+  "port": 22,
+  "privateKey": "~/.ssh/id_ed25519",
+  "localPath": ".",
+  "remotePath": "/opt/apps/99-scrapper",
+  "runtime": "docker",
+  "ignore": ["node_modules", ".git"],
+  "persistentPaths": ["data"],
+  "sharedFiles": [".env"],
+  "docker": {
+    "projectName": "99-scrapper",
+    "composeFile": "docker-compose.yml",
+    "envFile": "/opt/apps/99-scrapper/.env",
+    "requiredEnv": [
+      "POSTGRES_PASSWORD",
+      "POSTGRES_USER",
+      "POSTGRES_DB",
+      "POSTGRES_HOST_PORT",
+      "APP_DATA_DIR"
+    ],
+    "build": true,
+    "force": false
+  },
+  "health": {
+    "url": "http://127.0.0.1:3000/health",
+    "timeout": 30000,
+    "interval": 2000
+  },
+  "releases": { "keep": 5 }
+}
