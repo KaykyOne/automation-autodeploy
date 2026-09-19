@@ -110,7 +110,7 @@ Arquivos `.env` continuam protegidos por padrão. Use `autodeploy deploy --inclu
 
 Use [deploy.config.99-scrapper.example.json](deploy.config.99-scrapper.example.json) como configuração do projeto. O exemplo mantém `data/` fora do manifest, do upload e da cópia entre releases. Portanto SQLite legado, sessão do WhatsApp e perfis do Chromium só podem existir em `/opt/apps/99-scrapper/shared/data`.
 
-O arquivo de segredos deve existir somente na VPS, em `/opt/apps/99-scrapper/.env`, e não deve ser enviado com `--include-env`. Ele precisa conter valores reais para:
+O arquivo de segredos deve existir somente na VPS, em `/opt/apps/99-scrapper/.env`. Com `docker.envFile` configurado a CLI nem pergunta sobre enviar `.env`: ela confere que o arquivo existe antes de qualquer escrita e a release recebe apenas um symlink para ele. Ele precisa conter valores reais para:
 
 ```dotenv
 POSTGRES_DB=scrapper

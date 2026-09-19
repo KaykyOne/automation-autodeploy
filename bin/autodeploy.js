@@ -46,8 +46,14 @@ async function askIncludeEnv() {
 try {
   if (command === 'deploy') {
     const config = loadConfig(process.cwd());
-    const includeEnv = await askIncludeEnv();
-    console.log(includeEnv ? '→ Arquivos .env serão enviados nesta execução.' : '→ Arquivos .env continuarão protegidos/ignorados.');
+    // Com docker.envFile o .env vive somente na VPS e a release recebe um
+    // symlink para ele. Perguntar aqui seria oferecer uma escolha que o deploy
+    // descarta depois — e imprimir "serão enviados" seria simplesmente falso.
+    const persistentEnv = config.runtime === 'docker' && Boolean(config.docker.envFile);
+    const includeEnv = persistentEnv ? false : await askIncludeEnv();
+    console.log(persistentEnv
+      ? `→ .env permanece somente na VPS (${config.docker.envFile}); a release recebe um symlink.`
+      : includeEnv ? '→ Arquivos .env serão enviados nesta execução.' : '→ Arquivos .env continuarão protegidos/ignorados.');
     await deploy(config, { dryRun, includeEnv });
   } else if (command === 'restart') {
     const config = loadConfig(process.cwd());

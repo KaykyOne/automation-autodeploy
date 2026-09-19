@@ -221,6 +221,22 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
   const client = await connect(config);
   try {
     await exec(client, 'printf ok'); console.log('✓ SSH OK');
+    // Conferido antes de qualquer escrita: sem esse arquivo o deploy só falharia
+    // na validação do Compose, com um "No such file or directory" que não diz
+    // qual arquivo falta nem onde ele deveria estar.
+    if (config.runtime === 'docker' && config.docker.envFile) {
+      const envFile = config.docker.envFile;
+      const found = await exec(client, `test -f ${quote(envFile)} && printf yes || printf no`);
+      if (found.stdout.trim() !== 'yes') {
+        throw new Error([
+          `docker.envFile não existe na VPS: ${envFile}`,
+          '',
+          'Esse arquivo guarda os segredos e fica fora das releases, então precisa ser',
+          'criado uma vez, à mão, no servidor. Enquanto ele não existir, a release não',
+          'recebe o symlink de .env e o Compose sobe sem as variáveis.'
+        ].join('\n'));
+      }
+    }
     const previous = await currentRelease(client, projectPaths.current, projectPaths.releases);
     const previousRuntime = await readRuntimeState(client, projectPaths.base);
     const nextDocker = dockerIdentity(config);
