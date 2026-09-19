@@ -49,10 +49,15 @@ try {
     // Com docker.envFile o .env vive somente na VPS e a release recebe um
     // symlink para ele. Perguntar aqui seria oferecer uma escolha que o deploy
     // descarta depois — e imprimir "serão enviados" seria simplesmente falso.
+    // Com docker.envFile o .env vive fora das releases. A CLI cria esse arquivo
+    // no primeiro deploy a partir do local; responder que sim aqui é o que
+    // autoriza sobrescrever um que já exista na VPS.
     const persistentEnv = config.runtime === 'docker' && Boolean(config.docker.envFile);
-    const includeEnv = persistentEnv ? false : await askIncludeEnv();
+    const includeEnv = await askIncludeEnv();
     console.log(persistentEnv
-      ? `→ .env permanece somente na VPS (${config.docker.envFile}); a release recebe um symlink.`
+      ? (includeEnv
+        ? `→ .env local será gravado em ${config.docker.envFile} na VPS.`
+        : `→ .env fica somente na VPS (${config.docker.envFile}); criado a partir do local se ainda não existir.`)
       : includeEnv ? '→ Arquivos .env serão enviados nesta execução.' : '→ Arquivos .env continuarão protegidos/ignorados.');
     await deploy(config, { dryRun, includeEnv });
   } else if (command === 'restart') {

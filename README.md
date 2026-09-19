@@ -48,7 +48,7 @@ Crie `deploy.config.json` na raiz do projeto:
 "persistentPaths": ["data"]
 ```
 
-Cada nome é um diretório na raiz da release, e entra automaticamente no `ignore`. Serve para o que a aplicação escreve em tempo de execução: banco em arquivo, sessões, uploads, perfis de navegador. Sem isso a cópia entre releases arrasta esse conteúdo a cada deploy — e falha com `Permission denied` quando um container gravou ali como root, porque o usuário do deploy não consegue entrar no diretório. A CLI reconhece essa falha e diz qual nome acrescentar aqui.
+Cada nome é um diretório na raiz da release, entra automaticamente no `ignore` e é criado em `shared/` pelo deploy, com o dono da conta que deploya — antes que o container o crie como root e ninguém mais consiga olhar dentro. Serve para o que a aplicação escreve em tempo de execução: banco em arquivo, sessões, uploads, perfis de navegador. Sem isso a cópia entre releases arrasta esse conteúdo a cada deploy — e falha com `Permission denied` quando um container gravou ali como root, porque o usuário do deploy não consegue entrar no diretório. A CLI reconhece essa falha e diz qual nome acrescentar aqui.
 
 Somente nomes de raiz são aceitos. `data/perfil` é recusado na validação: exclua `data` inteiro e aponte a aplicação para um caminho fora das releases, como `<remotePath>/shared/data`.
 
@@ -110,7 +110,7 @@ Arquivos `.env` continuam protegidos por padrão. Use `autodeploy deploy --inclu
 
 Use [deploy.config.99-scrapper.example.json](deploy.config.99-scrapper.example.json) como configuração do projeto. O exemplo mantém `data/` fora do manifest, do upload e da cópia entre releases. Portanto SQLite legado, sessão do WhatsApp e perfis do Chromium só podem existir em `/opt/apps/99-scrapper/shared/data`.
 
-O arquivo de segredos deve existir somente na VPS, em `/opt/apps/99-scrapper/.env`. Com `docker.envFile` configurado a CLI nem pergunta sobre enviar `.env`: ela confere que o arquivo existe antes de qualquer escrita e a release recebe apenas um symlink para ele. Ele precisa conter valores reais para:
+O arquivo de segredos existe somente na VPS, em `/opt/apps/99-scrapper/.env`, e **a própria CLI o cria** no primeiro deploy, a partir do `.env` local, com modo 600. Não há passo manual no servidor. Nos deploys seguintes ele é mantido como está — a VPS é a fonte da verdade dele — e responder que sim à pergunta sobre `.env` é o que autoriza sobrescrevê-lo com o local. A release recebe apenas um symlink para ele. Ele precisa conter valores reais para:
 
 ```dotenv
 POSTGRES_DB=scrapper

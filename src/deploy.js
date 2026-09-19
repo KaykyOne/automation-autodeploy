@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { createManifest, MANIFEST_FILE } from './scanner.js';
 import { diffManifests } from './diff.js';
@@ -180,6 +181,25 @@ export function persistentPathHint(message, previous) {
   }
   return null;
 }
+/**
+ * Garante o arquivo de segredos fora das releases.
+ *
+ * A proposta da CLI é um comando só: não existe "crie isto à mão no servidor
+ * primeiro". Se o arquivo não existe, ele é criado a partir do .env local; se já
+ * existe, fica como está, porque a VPS é a fonte da verdade dele. Pedir o envio
+ * explicitamente (--include-env) é o que autoriza sobrescrever.
+ */
+async function ensurePersistentEnv(channel, client, config, localRoot, overwrite) {
+  const envFile = config.docker.envFile;
+  const exists = (await exec(client, `test -f ${quote(envFile)} && printf yes || printf no`)).stdout.trim() === 'yes';
+  if (exists && !overwrite) return;
+  await exec(client, `mkdir -p ${quote(path.posix.dirname(envFile))}`);
+  await put(channel, path.join(localRoot, '.env'), envFile);
+  // Segredos legíveis por qualquer conta da máquina anulam o motivo de tirá-los
+  // do repositório.
+  await exec(client, `chmod 600 ${quote(envFile)}`);
+  console.log(exists ? `✓ .env da VPS atualizado: ${envFile}` : `✓ .env criado na VPS a partir do local: ${envFile}`);
+}
 async function copyPreviousRelease(client, previous, release, persistentPaths) {
   try {
     if (!persistentPaths.length) {
@@ -221,21 +241,12 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
   const client = await connect(config);
   try {
     await exec(client, 'printf ok'); console.log('✓ SSH OK');
-    // Conferido antes de qualquer escrita: sem esse arquivo o deploy só falharia
-    // na validação do Compose, com um "No such file or directory" que não diz
-    // qual arquivo falta nem onde ele deveria estar.
-    if (config.runtime === 'docker' && config.docker.envFile) {
-      const envFile = config.docker.envFile;
-      const found = await exec(client, `test -f ${quote(envFile)} && printf yes || printf no`);
-      if (found.stdout.trim() !== 'yes') {
-        throw new Error([
-          `docker.envFile não existe na VPS: ${envFile}`,
-          '',
-          'Esse arquivo guarda os segredos e fica fora das releases, então precisa ser',
-          'criado uma vez, à mão, no servidor. Enquanto ele não existir, a release não',
-          'recebe o symlink de .env e o Compose sobe sem as variáveis.'
-        ].join('\n'));
-      }
+    // Com docker.envFile o arquivo de segredos mora fora das releases, e é a CLI
+    // que o coloca lá a partir do .env local. Sem origem não há o que copiar, e
+    // isso é melhor descobrir antes de escrever qualquer coisa no servidor.
+    const persistentEnv = config.runtime === 'docker' && Boolean(config.docker.envFile);
+    if (persistentEnv && !fs.existsSync(path.join(localRoot, '.env'))) {
+      throw new Error(`docker.envFile está configurado (${config.docker.envFile}), mas não existe .env em ${localRoot} para enviar.`);
     }
     const previous = await currentRelease(client, projectPaths.current, projectPaths.releases);
     const previousRuntime = await readRuntimeState(client, projectPaths.base);
@@ -249,8 +260,9 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
     const previousDocker = previousRuntime?.docker ?? legacyDocker;
     const replaceDocker = Boolean(previous && previousDocker && !sameDockerIdentity(previousDocker, nextDocker));
     console.log('→ Gerando e comparando manifest...');
-    const persistentDockerEnv = Boolean(config.runtime === 'docker' && config.docker.envFile);
-    const sendReleaseEnv = includeEnv && !persistentDockerEnv;
+    // Com o .env persistente, enviar um .env dentro da release seria criar uma
+    // segunda fonte da verdade para os mesmos segredos.
+    const sendReleaseEnv = includeEnv && !persistentEnv;
     const scanIgnore = sendReleaseEnv ? config.ignore.filter((item) => !isEnvFile(item)) : config.ignore;
     const manifest = await createManifest(localRoot, scanIgnore);
     const priorManifest = await readManifest(client, previous);
@@ -262,6 +274,14 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
     console.log(`\nUpload estimado: ${uploadFiles.length} arquivos, ${formatSize(uploadBytes)}`);
     if (dryRun) { console.log('\nNenhuma alteração foi realizada.'); return; }
     await exec(client, `mkdir -p ${quote(projectPaths.releases)} ${quote(projectPaths.shared)} ${quote(projectPaths.release)}`);
+    // Os diretórios persistentes nascem em shared/, do dono do deploy. Sem isso
+    // quem cria é o container, como root, e a partir daí o dono do deploy não
+    // consegue mais nem olhar o que tem dentro.
+    if (config.persistentPaths.length) {
+      await exec(client, `mkdir -p ${config.persistentPaths.map((item) => quote(`${projectPaths.shared}/${item}`)).join(' ')}`);
+    }
+    const channel = await sftp(client);
+    if (persistentEnv) await ensurePersistentEnv(channel, client, config, localRoot, includeEnv);
     if (previous) await copyPreviousRelease(client, previous, projectPaths.release, config.persistentPaths);
     // A release nasce como cópia da anterior. Ao trocar o arquivo Compose,
     // removemos a cópia antiga para que a nova release contenha somente o Compose enviado.
@@ -273,7 +293,6 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
     // o SFTP nunca escreva acidentalmente no arquivo compartilhado.
     const envUploads = sendReleaseEnv ? uploadFiles.filter(isEnvFile) : [];
     if (envUploads.length) await exec(client, `rm -f -- ${envUploads.map((file) => quote(filePath(projectPaths.release, file))).join(' ')}`);
-    const channel = await sftp(client);
     console.log('→ Enviando arquivos...'); await uploadChanged(channel, client, config, projectPaths.release, uploadFiles);
     if (diff.deleted.length) await exec(client, `rm -f -- ${diff.deleted.map((file) => quote(filePath(projectPaths.release, file))).join(' ')}`);
     await write(channel, filePath(projectPaths.release, MANIFEST_FILE), JSON.stringify(manifest, null, 2));
