@@ -1,6 +1,6 @@
 {
   "name": "simple-ssh-autodeploy",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "CLI multiplataforma para deploy incremental via SSH/SFTP com releases e rollback",
   "type": "module",
   "bin": {
@@ -18,7 +18,7 @@
   "keywords": ["deploy", "ssh", "sftp", "cli", "rollback"],
   "scripts": {
     "start": "node ./bin/autodeploy.js",
-    "check": "node --check ./bin/autodeploy.js && node --check ./src/config.js && node --check ./src/deploy.js && node --check ./src/ssh.js && node --check ./src/scanner.js && node --check ./src/diff.js && node --test"
+    "check": "node --check ./bin/autodeploy.js && node --check ./src/config.js && node --check ./src/deploy.js && node --check ./src/ssh.js && node --check ./src/scanner.js && node --check ./src/diff.js && node --check ./src/runtime.js && node --check ./src/ops.js && node --check ./src/init.js && node --check ./src/skill.js && node --check ./src/detect.js && node --test"
   },
   "engines": {
     "node": ">=18"

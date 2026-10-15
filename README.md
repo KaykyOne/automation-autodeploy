@@ -4,19 +4,57 @@ CLI em JavaScript puro para deploy incremental e seguro em VPS Linux. Funciona d
 
 O transporte é feito com `ssh2` (SSH + SFTP), e cada release tem um manifest SHA-256. Depois do primeiro deploy, só arquivos adicionados ou modificados são enviados; a nova release começa como cópia da release ativa e recebe as alterações.
 
-## Instalação
+## Início rápido
 
 ```powershell
 npm install
 npm link
+autodeploy init      # detecta docker/pm2, cria deploy.config.json e AUTODEPLOY.md
+autodeploy doctor    # confere SSH, docker/pm2, permissões na VPS
 autodeploy deploy --dry-run
 autodeploy deploy
-autodeploy restart
 ```
 
-Na VPS continuam necessários `curl` para health checks e PM2 ou Docker Compose conforme o runtime escolhido.
+`init` pergunta só o essencial (host, usuário, health check opcional), adiciona `deploy.config.json` ao `.gitignore` e gera o **`AUTODEPLOY.md`**: um arquivo de contexto na raiz do projeto, com formato de skill, que explica a uma IA (Claude Code, Cursor...) como publicar, quais comandos usar, o que nunca fazer e como resolver erros comuns. Ele não é enviado à VPS.
 
-`autodeploy restart` não envia arquivos nem cria release: ele reinicia a release apontada por `current` e executa o health check configurado. Em Docker, usa `docker compose restart`; em PM2, aplica o mesmo comando de reinício usado no deploy.
+Na VPS continuam necessários `curl` para health checks e PM2 ou Docker Compose conforme o runtime.
+
+### Comandos
+
+| Comando | O que faz |
+| --- | --- |
+| `init` | Cria config + `AUTODEPLOY.md` (`--force` recria; `--host --user --port --health --yes` para não-interativo) |
+| `doctor` | Verifica a VPS antes do deploy |
+| `deploy [--dry-run] [--yes] [--include-env]` | Deploy incremental com rollback automático |
+| `status` / `logs [-f] [--tail N]` | Estado e logs da aplicação |
+| `restart` | Reinicia a release ativa |
+| `releases` / `rollback [id]` | Lista releases / volta para a anterior |
+| `unlock` | Libera o lock de um deploy interrompido |
+| `server add <nome>` / `server list` | Perfis de servidor reutilizáveis |
+
+`--yes` nunca pergunta nada e nunca envia `.env` por conta própria (use `--include-env` ou `envPolicy`).
+
+### Configuração mínima
+
+Só `host`, `user` e `runtime` são obrigatórios. Padrões: `name` vem do `package.json`/pasta, `remotePath` = `/opt/apps/<name>`, `port` 22, `releases.keep` 5.
+
+```json
+{ "host": "1.2.3.4", "user": "deploy", "runtime": "docker",
+  "persistentPaths": "auto",
+  "docker": { "envFile": true, "requiredEnv": "auto" } }
+```
+
+- **`server`**: em vez de `host`/`user`/`port`/`privateKey`, use `"server": "minha-vps"`, cadastrado uma vez com `autodeploy server add minha-vps` (fica em `~/.autodeploy/servers.json`). Valores do projeto vencem os do perfil.
+- **`docker.envFile: true`**: equivale a `<remotePath>/.env`.
+- **`docker.requiredEnv: "auto"`**: usa as `${VAR}` sem valor padrão do Compose.
+- **`persistentPaths: "auto"`**: usa os bind mounts relativos do Compose (`./data:/app/data`), exceto pastas que existem localmente e não estão no `.gitignore` (provável código-fonte). O deploy imprime o que deduziu.
+- **`envPolicy`**: `"ask"` (padrão), `"never"` ou `"overwrite"`: decide o que fazer com o `.env` sem perguntar toda vez.
+- **`respectGitignore: true`**: soma os padrões do `.gitignore` ao `ignore` (sem suporte a `!negação`).
+- Chaves desconhecidas geram aviso com sugestão (`persistantPaths` → `persistentPaths`).
+
+Deploys e rollbacks ainda usam um lock remoto (`.deploy.lock`); se um deploy for interrompido, `autodeploy unlock`. Se o deploy falha antes de ativar, a release incompleta é removida. No PM2, o processo é recriado a partir de `current` a cada deploy (um `pm2 restart` reaproveitaria o diretório de uma release antiga).
+
+`autodeploy restart` não envia arquivos nem cria release: ele reinicia a release apontada por `current` e executa o health check configurado.
 
 ## Configuração V3
 

@@ -3,14 +3,13 @@ import path from 'node:path';
 import { createManifest, MANIFEST_FILE } from './scanner.js';
 import { diffManifests } from './diff.js';
 import { connect, exec, put, sftp, write } from './ssh.js';
+import { quote, runtimeCommand, restartCommand, dockerIdentity, sameDockerIdentity, dockerComposeCommand, dockerEnvSetup, dockerDownCommand, dockerStartCommand, healthCheck } from './runtime.js';
 
-const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 const RUNTIME_STATE_FILE = '.autodeploy-runtime.json';
 
 function releaseId() { return new Date().toISOString().replace(/[-:]/g, '').replace(/\..+/, '').replace('T', '-'); }
-function paths(config, id) { const base = config.remotePath; return { base, releases: `${base}/releases`, shared: `${base}/shared`, current: `${base}/current`, release: `${base}/releases/${id}` }; }
-function assertInside(base, target) {
+export function paths(config, id) { const base = config.remotePath; return { base, releases: `${base}/releases`, shared: `${base}/shared`, current: `${base}/current`, release: `${base}/releases/${id}` }; }
+export function assertInside(base, target) {
   const normalizedBase = path.posix.normalize(base);
   const normalizedTarget = path.posix.normalize(target);
   if (!normalizedTarget.startsWith(`${normalizedBase}/`)) throw new Error(`Caminho remoto fora do projeto bloqueado: ${target}`);
@@ -36,7 +35,7 @@ function isEnvFile(file) { return path.posix.basename(file).startsWith('.env'); 
 function withoutEnv(manifest) {
   return Object.fromEntries(Object.entries(manifest).filter(([file]) => !isEnvFile(file)));
 }
-async function currentRelease(client, current, releases) {
+export async function currentRelease(client, current, releases) {
   const resolved = (await exec(client, `if [ -L ${quote(current)} ]; then readlink -f ${quote(current)}; fi`)).stdout.trim();
   if (!resolved) return null;
   return assertInside(releases, resolved);
@@ -52,53 +51,6 @@ function printDiff(diff, manifest) {
   console.log(`\n${diff.modified.length} modificados, ${diff.added.length} novos, ${diff.deleted.length} removidos, ${diff.unchanged.length} inalterados`);
 }
 function formatSize(size) { return size < 1024 ? `${size} B` : size < 1024 ** 2 ? `${(size / 1024).toFixed(1)} KB` : `${(size / 1024 ** 2).toFixed(1)} MB`; }
-function runtimeCommand(config) {
-  if (config.runtime === 'pm2') {
-    if (config.pm2.restartCommand) return config.pm2.restartCommand;
-    const name = config.pm2.name ?? config.name;
-    return `pm2 describe ${quote(name)} >/dev/null 2>&1 && pm2 restart ${quote(name)} || pm2 start ${quote(config.pm2.script)} --name ${quote(name)}`;
-  }
-  const compose = dockerComposeCommand(dockerIdentity(config));
-  // `up` não oferece --no-cache. No modo force, o build precisa ocorrer
-  // separadamente antes de subir os containers.
-  const up = config.docker.force ? `${compose} build --no-cache && ${compose} up -d` : `${compose} up -d${config.docker.build === false ? '' : ' --build'}`;
-  return config.docker.envFile ? `${dockerEnvSetup(dockerIdentity(config))} ${compose} config --quiet && ${up}` : up;
-}
-function restartCommand(config) {
-  if (config.runtime === 'pm2') return runtimeCommand(config);
-  const identity = dockerIdentity(config);
-  const compose = dockerComposeCommand(identity);
-  return identity.envFile ? `${dockerEnvSetup(identity)} ${compose} config --quiet && ${compose} restart` : `${compose} restart`;
-}
-function dockerIdentity(config) {
-  if (config.runtime !== 'docker') return null;
-  return {
-    projectName: config.docker.projectName ?? config.name.replace(/[^a-zA-Z0-9_-]/g, '-'),
-    composeFile: config.docker.composeFile ?? null,
-    envFile: config.docker.envFile ?? null,
-    requiredEnv: config.docker.requiredEnv ?? []
-  };
-}
-function sameDockerIdentity(first, second) {
-  return first?.projectName === second?.projectName
-    && first?.composeFile === second?.composeFile
-    && first?.envFile === second?.envFile
-    && JSON.stringify(first?.requiredEnv ?? []) === JSON.stringify(second?.requiredEnv ?? []);
-}
-function dockerComposeCommand(identity) {
-  return `docker compose${identity.envFile ? ` --env-file ${quote(identity.envFile)}` : ''} -p ${quote(identity.projectName)}${identity.composeFile ? ` -f ${quote(identity.composeFile)}` : ''}`;
-}
-function dockerEnvSetup(identity) {
-  const required = identity.requiredEnv.map((name) => `test -n "\$${name}"`).join(' && ');
-  return `set -a; . ${quote(identity.envFile)}; set +a;${required ? ` ${required} &&` : ''}`;
-}
-function dockerDownCommand(identity) {
-  return `${identity.envFile ? `${dockerEnvSetup(identity)} ` : ''}${dockerComposeCommand(identity)} down --remove-orphans`;
-}
-function dockerStartCommand(identity) {
-  const compose = dockerComposeCommand(identity);
-  return identity.envFile ? `${dockerEnvSetup(identity)} ${compose} config --quiet && ${compose} up -d` : `${compose} up -d`;
-}
 async function validateDockerRelease(client, config, release) {
   if (config.runtime !== 'docker' || !config.docker.envFile) return;
   const identity = dockerIdentity(config);
@@ -131,15 +83,6 @@ async function writeRuntimeState(channel, base, config) {
   const docker = dockerIdentity(config);
   if (!docker) return;
   await write(channel, `${base}/${RUNTIME_STATE_FILE}`, JSON.stringify({ version: 1, runtime: 'docker', docker }, null, 2));
-}
-async function healthCheck(client, config, current) {
-  if (!config.healthCheck) return;
-  const timeout = Math.max(1, Number(config.healthCheck.timeoutSeconds ?? Math.ceil((config.healthCheck.timeout ?? 5000) / 1000)));
-  const tries = Math.max(1, Number(config.healthCheck.retries ?? Math.ceil((config.healthCheck.timeout ?? 30000) / (config.healthCheck.interval ?? config.healthCheck.intervalMs ?? 2000))));
-  const command = config.healthCheck.command ?? `curl -fsS --max-time ${timeout} ${quote(config.healthCheck.url)} >/dev/null`;
-  let error;
-  for (let i = 1; i <= tries; i++) { try { await exec(client, `cd ${quote(current)} && ${command}`); console.log(`✓ Health check OK (${i}/${tries})`); return; } catch (caught) { error = caught; if (i < tries) await sleep(Number(config.healthCheck.interval ?? config.healthCheck.intervalMs ?? 2000)); } }
-  throw new Error(`Health check falhou: ${error.message}`);
 }
 async function uploadChanged(channel, client, config, release, files) {
   const localRoot = path.resolve(process.cwd(), config.localPath);
@@ -227,11 +170,25 @@ async function copyPreviousRelease(client, previous, release, persistentPaths) {
     ].join('\n'));
   }
 }
-async function prune(client, config, projectPaths) {
+export async function prune(client, config, projectPaths) {
   const protectedRelease = await currentRelease(client, projectPaths.current, projectPaths.releases);
   const output = (await exec(client, `find ${quote(projectPaths.releases)} -mindepth 1 -maxdepth 1 -type d -printf '%f\\n' | sort -r`)).stdout.trim().split(/\r?\n/).filter(Boolean);
   const remove = output.slice(config.keepReleases).map((id) => `${projectPaths.releases}/${id}`).filter((item) => item !== protectedRelease);
   if (remove.length) await exec(client, `rm -rf -- ${remove.map((item) => quote(assertInside(projectPaths.releases, item))).join(' ')}`);
+}
+
+const LOCK_DIR = '.deploy.lock';
+async function acquireLock(client, base) {
+  await exec(client, `mkdir -p ${quote(base)}`);
+  try { await exec(client, `mkdir ${quote(`${base}/${LOCK_DIR}`)}`); }
+  catch {
+    throw new Error(`Outro deploy está em andamento, ou um anterior foi interrompido (${base}/${LOCK_DIR}).\nSe tiver certeza de que não há deploy rodando, libere com: autodeploy unlock`);
+  }
+}
+export async function unlock(config) {
+  const client = await connect(config);
+  try { await exec(client, `rmdir ${quote(`${config.remotePath}/${LOCK_DIR}`)} 2>/dev/null || true`); console.log('✓ Lock liberado.'); }
+  finally { client.end(); }
 }
 
 export async function deploy(config, { dryRun = false, includeEnv = false } = {}) {
@@ -239,6 +196,7 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
   console.log(`\nAutoDeploy V3: ${config.name}\n${config.user}@${config.host}:${config.remotePath}${dryRun ? ' | DRY RUN' : ''}\n`);
   console.log('→ Validando SSH...');
   const client = await connect(config);
+  let locked = false; let releaseCreated = false; let activated = false;
   try {
     await exec(client, 'printf ok'); console.log('✓ SSH OK');
     // Com docker.envFile o arquivo de segredos mora fora das releases, e é a CLI
@@ -273,7 +231,8 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
     const uploadFiles = [...diff.added, ...diff.modified]; const uploadBytes = uploadFiles.reduce((total, file) => total + manifest[file].size, 0);
     console.log(`\nUpload estimado: ${uploadFiles.length} arquivos, ${formatSize(uploadBytes)}`);
     if (dryRun) { console.log('\nNenhuma alteração foi realizada.'); return; }
-    await exec(client, `mkdir -p ${quote(projectPaths.releases)} ${quote(projectPaths.shared)} ${quote(projectPaths.release)}`);
+    await acquireLock(client, projectPaths.base); locked = true;
+    await exec(client, `mkdir -p ${quote(projectPaths.releases)} ${quote(projectPaths.shared)} ${quote(projectPaths.release)}`); releaseCreated = true;
     // Os diretórios persistentes nascem em shared/, do dono do deploy. Sem isso
     // quem cria é o container, como root, e a partir daí o dono do deploy não
     // consegue mais nem olhar o que tem dentro.
@@ -303,7 +262,7 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
       console.log(`→ Removendo o stack Compose anterior (${previousDocker.projectName})...`);
       await exec(client, `cd ${quote(projectPaths.current)} && ${dockerDownCommand(previousDocker)}`);
     }
-    console.log('→ Ativando release...'); await exec(client, `ln -sfnT ${quote(projectPaths.release)} ${quote(projectPaths.current)}`);
+    console.log('→ Ativando release...'); await exec(client, `ln -sfnT ${quote(projectPaths.release)} ${quote(projectPaths.current)}`); activated = true;
     try { console.log(`→ Reiniciando ${config.runtime}...`); await exec(client, `cd ${quote(projectPaths.current)} && ${runtimeCommand(config)}`); await healthCheck(client, config, projectPaths.current); }
     catch (error) {
       if (!previous) throw error;
@@ -324,7 +283,17 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
     try { await prune(client, config, projectPaths); }
     catch (error) { console.warn(`⚠ Deploy concluído, mas a limpeza de releases antigas falhou: ${error.message}`); }
     console.log(`\nDeploy concluído: ${projectPaths.release}`);
-  } finally { client.end(); }
+  } catch (error) {
+    // Falhou antes de ativar: a release meio montada não serve para nada e só ocupa disco.
+    if (releaseCreated && !activated) {
+      await exec(client, `rm -rf -- ${quote(assertInside(`${config.remotePath}/releases`, `${config.remotePath}/releases/${id}`))}`).catch(() => {});
+      console.error('→ Release incompleta removida; a versão ativa não foi tocada.');
+    }
+    throw error;
+  } finally {
+    if (locked) await exec(client, `rmdir ${quote(`${config.remotePath}/${LOCK_DIR}`)}`).catch(() => {});
+    client.end();
+  }
 }
 
 export async function restart(config) {

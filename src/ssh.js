@@ -50,3 +50,13 @@ export function write(sftpChannel, remote, content) {
     stream.once('error', reject).once('close', resolve).end(content);
   });
 }
+
+/** Executa e repassa a saída em tempo real (logs -f). Termina quando o comando termina. */
+export function stream(client, command) {
+  return new Promise((resolve, reject) => client.exec(command, (error, channel) => {
+    if (error) return reject(error);
+    channel.on('data', (chunk) => process.stdout.write(chunk));
+    channel.stderr.on('data', (chunk) => process.stderr.write(chunk));
+    channel.on('close', (code) => code === 0 ? resolve() : reject(new Error(`Comando remoto terminou com código ${code}`)));
+  }));
+}
