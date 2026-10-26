@@ -7,6 +7,10 @@ import { loadConfig } from '../src/config.js';
 import { deploy, restart, unlock } from '../src/deploy.js';
 import { doctor, logs, releases, rollback, status } from '../src/ops.js';
 import { init, serverAdd, serverList } from '../src/init.js';
+import { setCommandLogger } from '../src/ssh.js';
+import * as ui from '../src/ui.js';
+
+setCommandLogger(ui.log);
 
 const { values: flags, positionals } = parseArgs({
   allowPositionals: true,
@@ -39,7 +43,7 @@ Começar:
   autodeploy doctor               confere a VPS (SSH, docker/pm2, permissões)
 
 Dia a dia:
-  autodeploy deploy [--dry-run] [--yes] [--include-env]
+  autodeploy deploy [--dry-run] [--yes] [--include-env] [--force]
   autodeploy status
   autodeploy logs [-f] [--tail 200]
   autodeploy restart
@@ -51,7 +55,9 @@ Servidores reutilizáveis (host/user/chave uma vez só, em ~/.autodeploy/servers
   autodeploy server add <nome> [--host IP --user USER --port 22 --key ~/.ssh/id]
   autodeploy server list
 
-Flags: --yes/-y não pergunta nada (CI, IA) · --force sobrescreve no init.
+Flags: --yes/-y não pergunta nada (CI, IA)
+       --force no deploy: release completa do zero, mesmo sem mudanças (com .env, reenvia o local)
+       --force no init: sobrescreve config e AUTODEPLOY.md
 Fluxo: manifest SHA-256 -> SFTP incremental -> build -> ativa current -> restart -> health check
        se restart/health falhar -> rollback automático
 `);
@@ -96,7 +102,7 @@ try {
         ? `→ .env local será gravado em ${config.docker.envFile} na VPS.`
         : `→ .env fica somente na VPS (${config.docker.envFile}); criado a partir do local se ainda não existir.`)
       : includeEnv ? '→ Arquivos .env serão enviados nesta execução.' : '→ Arquivos .env continuarão protegidos/ignorados.');
-    await deploy(config, { dryRun: flags['dry-run'], includeEnv });
+    await deploy(config, { dryRun: flags['dry-run'], includeEnv, force: flags.force });
   } else if (command === 'restart') await restart(load());
   else if (command === 'unlock') await unlock(load());
   else if (command === 'doctor') await doctor(load());
@@ -105,7 +111,10 @@ try {
   else if (command === 'rollback') await rollback(load(), rest[0]);
   else if (command === 'logs') await logs(load(), { follow: flags.follow, tail: Number(flags.tail ?? 200) });
   else help();
+  if (['deploy', 'restart'].includes(command) && !flags['dry-run']) ui.flushLog();
 } catch (error) {
-  console.error(`\n✗ ${error.message}\n`);
+  // Falhas dentro de uma etapa ganham relatório (etapa, quando, onde, comando, saída);
+  // erros de uso/configuração continuam sendo uma linha só.
+  console.error(error.step || error.command ? ui.failureReport(error) : `\n✗ ${error.message}\n`);
   process.exit(1);
 }
