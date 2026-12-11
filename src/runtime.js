@@ -3,7 +3,7 @@ import { exec } from './ssh.js';
 export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 export const quote = (value) => `'${String(value).replaceAll("'", "'\\''")}'`;
 
-export function runtimeCommand(config) {
+export function runtimeCommand(config, { noCache = false } = {}) {
   if (config.runtime === 'pm2') {
     if (config.pm2.restartCommand) return config.pm2.restartCommand;
     const name = config.pm2.name ?? config.name;
@@ -15,7 +15,7 @@ export function runtimeCommand(config) {
   const compose = dockerComposeCommand(dockerIdentity(config));
   // `up` não oferece --no-cache. No modo force, o build precisa ocorrer
   // separadamente antes de subir os containers.
-  const up = config.docker.force ? `${compose} build --no-cache && ${compose} up -d` : `${compose} up -d${config.docker.build === false ? '' : ' --build'}`;
+  const up = config.docker.force || noCache ? `${compose} build --no-cache && ${compose} up -d` : `${compose} up -d${config.docker.build === false ? '' : ' --build'}`;
   return config.docker.envFile ? `${dockerEnvSetup(dockerIdentity(config))} ${compose} config --quiet && ${up}` : up;
 }
 export function restartCommand(config) {
@@ -43,8 +43,12 @@ export function dockerComposeCommand(identity) {
   return `docker compose${identity.envFile ? ` --env-file ${quote(identity.envFile)}` : ''} -p ${quote(identity.projectName)}${identity.composeFile ? ` -f ${quote(identity.composeFile)}` : ''}`;
 }
 export function dockerEnvSetup(identity) {
-  const required = identity.requiredEnv.map((name) => `test -n "\$${name}"`).join(' && ');
-  return `set -a; . ${quote(identity.envFile)}; set +a;${required ? ` ${required} &&` : ''}`;
+  // Cada variável obrigatória falha com o próprio nome. Um `test -n` solto sai com
+  // código 1 e nenhuma mensagem, e ninguém consegue dizer o que faltou.
+  const required = identity.requiredEnv
+    .map((name) => ` [ -n "\$${name}" ] || { echo ${quote(`Variável obrigatória vazia ou ausente em ${identity.envFile}: ${name}`)} >&2; exit 1; };`)
+    .join('');
+  return `[ -r ${quote(identity.envFile)} ] || { echo ${quote(`Arquivo de variáveis não encontrado ou ilegível: ${identity.envFile}`)} >&2; exit 1; }; set -a; . ${quote(identity.envFile)}; set +a;${required}`;
 }
 export function dockerDownCommand(identity) {
   return `${identity.envFile ? `${dockerEnvSetup(identity)} ` : ''}${dockerComposeCommand(identity)} down --remove-orphans`;
@@ -54,14 +58,16 @@ export function dockerStartCommand(identity) {
   return identity.envFile ? `${dockerEnvSetup(identity)} ${compose} config --quiet && ${compose} up -d` : `${compose} up -d`;
 }
 
-export async function healthCheck(client, config, current) {
+export async function healthCheck(client, config, current, onAttempt = () => {}) {
   if (!config.healthCheck) return;
   const timeout = Math.max(1, Number(config.healthCheck.timeoutSeconds ?? Math.ceil((config.healthCheck.timeout ?? 5000) / 1000)));
   const tries = Math.max(1, Number(config.healthCheck.retries ?? Math.ceil((config.healthCheck.timeout ?? 30000) / (config.healthCheck.interval ?? config.healthCheck.intervalMs ?? 2000))));
   const command = config.healthCheck.command ?? `curl -fsS --max-time ${timeout} ${quote(config.healthCheck.url)} >/dev/null`;
   let error;
-  for (let i = 1; i <= tries; i++) { try { await exec(client, `cd ${quote(current)} && ${command}`); console.log(`✓ Health check OK (${i}/${tries})`); return; } catch (caught) { error = caught; if (i < tries) await sleep(Number(config.healthCheck.interval ?? config.healthCheck.intervalMs ?? 2000)); } }
-  throw new Error(`Health check falhou: ${error.message}`);
+  for (let i = 1; i <= tries; i++) { onAttempt(i, tries, error); try { await exec(client, `cd ${quote(current)} && ${command}`); return i; } catch (caught) { error = caught; if (i < tries) await sleep(Number(config.healthCheck.interval ?? config.healthCheck.intervalMs ?? 2000)); } }
+  const failure = new Error(`Health check falhou: ${error.message}`);
+  Object.assign(failure, { command: error.command, exitCode: error.exitCode, stderr: error.stderr, stdout: error.stdout });
+  throw failure;
 }
 
 export function statusCommand(config) {

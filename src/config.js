@@ -10,6 +10,7 @@ const DEFAULT_IGNORE = [
   '.env.*',
   'deploy.config.json',
   'AUTODEPLOY.md',
+  '.autodeploy-last.log',
   '.autodeploy-manifest.json'
 ];
 

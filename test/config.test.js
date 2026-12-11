@@ -75,3 +75,38 @@ test('AUTODEPLOY.md cita runtime e comandos', () => {
   assert.match(md, /autodeploy deploy --dry-run/);
   assert.match(md, /Docker Compose/);
 });
+
+test('variável obrigatória ausente falha dizendo qual é (e não com código 1 mudo)', async () => {
+  const { execFileSync, spawnSync } = await import('node:child_process');
+  const { dockerEnvSetup } = await import('../src/runtime.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'autodeploy-env-'));
+  const envFile = path.join(dir, '.env');
+  fs.writeFileSync(envFile, 'A=1\nB=\n');
+  const run = (names) => spawnSync('sh', ['-c', `${dockerEnvSetup({ envFile, requiredEnv: names })} echo ok`], { encoding: 'utf8' });
+  assert.equal(run(['A']).stdout.trim(), 'ok');
+  const missing = run(['A', 'B']);
+  assert.notEqual(missing.status, 0);
+  assert.match(missing.stderr, /vazia ou ausente.*: B/);
+  assert.match(spawnSync('sh', ['-c', dockerEnvSetup({ envFile: path.join(dir, 'nope'), requiredEnv: [] })], { encoding: 'utf8' }).stderr, /não encontrado/);
+  void execFileSync;
+});
+
+test('relatório de falha mostra etapa, comando, código e saída', async () => {
+  const ui = await import('../src/ui.js');
+  const { RemoteCommandError } = await import('../src/ssh.js');
+  ui.setContext({ target: 'u@h:/opt/apps/x', release: '20260101-000000' });
+  const error = new RemoteCommandError('docker compose config', 1, '', 'Variável obrigatória vazia ou ausente em /x/.env: SECRET');
+  await assert.rejects(ui.step('Validando', async () => { throw error; }));
+  const report = ui.failureReport(error, fs.mkdtempSync(path.join(os.tmpdir(), 'autodeploy-log-')));
+  assert.match(report, /Falhou na etapa 1\/\?: Validando/);
+  assert.match(report, /Comando: docker compose config/);
+  assert.match(report, /Código de saída: 1/);
+  assert.match(report, /SECRET/);
+  assert.match(report, /u@h:\/opt\/apps\/x/);
+});
+
+test('noCache faz o build sem cache só quando pedido', () => {
+  const docker = { runtime: 'docker', name: 'a', docker: {} };
+  assert.doesNotMatch(runtimeCommand(docker), /--no-cache/);
+  assert.match(runtimeCommand(docker, { noCache: true }), /build --no-cache.*up -d/);
+});

@@ -26,13 +26,48 @@ export async function connect(config) {
   return client;
 }
 
-export function exec(client, command) {
+export class RemoteCommandError extends Error {
+  constructor(command, exitCode, stdout, stderr) {
+    super(stderr.trim() || stdout.trim() || `Comando remoto terminou com c\u00f3digo ${exitCode}`);
+    this.name = 'RemoteCommandError';
+    Object.assign(this, { command, exitCode, stdout, stderr });
+  }
+}
+
+let commandLogger = () => {};
+/** Permite ao CLI registrar cada comando remoto no log sem acoplar este m\u00f3dulo \u00e0 UI. */
+export function setCommandLogger(fn) { commandLogger = fn; }
+
+/**
+ * Executa um comando remoto. Com `onLine`, cada linha de stdout/stderr é repassada
+ * assim que chega — é o que permite mostrar um docker build longo em andamento.
+ */
+export function exec(client, command, { onLine } = {}) {
   return new Promise((resolve, reject) => client.exec(command, (error, stream) => {
     if (error) return reject(error);
     let stdout = ''; let stderr = '';
-    stream.on('data', (chunk) => { stdout += chunk; });
-    stream.stderr.on('data', (chunk) => { stderr += chunk; });
-    stream.on('close', (code) => code === 0 ? resolve({ stdout, stderr }) : reject(new Error(stderr.trim() || stdout.trim() || `Comando remoto terminou com c\u00f3digo ${code}`)));
+    commandLogger(`$ ${command}`);
+    const splitter = () => {
+      let pending = '';
+      return {
+        push(chunk) {
+          if (!onLine) return;
+          pending += chunk;
+          const lines = pending.split(/\r?\n|\r/);
+          pending = lines.pop();
+          for (const line of lines) onLine(line);
+        },
+        flush() { if (onLine && pending) onLine(pending); pending = ''; }
+      };
+    };
+    const out = splitter(); const err = splitter();
+    stream.on('data', (chunk) => { stdout += chunk; out.push(String(chunk)); });
+    stream.stderr.on('data', (chunk) => { stderr += chunk; err.push(String(chunk)); });
+    stream.on('close', (code) => {
+      out.flush(); err.flush();
+      commandLogger(`  -> c\u00f3digo ${code}${!onLine && stderr.trim() ? `\n  stderr: ${stderr.trim()}` : ''}`);
+      return code === 0 ? resolve({ stdout, stderr }) : reject(new RemoteCommandError(command, code, stdout, stderr));
+    });
   }));
 }
 

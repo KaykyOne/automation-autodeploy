@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createManifest, MANIFEST_FILE } from './scanner.js';
 import { diffManifests } from './diff.js';
 import { connect, exec, put, sftp, write } from './ssh.js';
+import * as ui from './ui.js';
 import { quote, runtimeCommand, restartCommand, dockerIdentity, sameDockerIdentity, dockerComposeCommand, dockerEnvSetup, dockerDownCommand, dockerStartCommand, healthCheck } from './runtime.js';
 
 const RUNTIME_STATE_FILE = '.autodeploy-runtime.json';
@@ -59,7 +60,6 @@ async function validateDockerRelease(client, config, release) {
     composeFile: identity.composeFile ? filePath(release, identity.composeFile) : null
   };
   const compose = dockerComposeCommand(releaseIdentity);
-  console.log('→ Validando variáveis e Docker Compose...');
   await exec(client, `cd ${quote(release)} && ${dockerEnvSetup(identity)} ${compose} config --quiet`);
 }
 async function readRuntimeState(client, base) {
@@ -84,13 +84,30 @@ async function writeRuntimeState(channel, base, config) {
   if (!docker) return;
   await write(channel, `${base}/${RUNTIME_STATE_FILE}`, JSON.stringify({ version: 1, runtime: 'docker', docker }, null, 2));
 }
-async function uploadChanged(channel, client, config, release, files) {
+async function uploadChanged(channel, client, config, release, files, sizes = {}) {
   const localRoot = path.resolve(process.cwd(), config.localPath);
   const dirs = [...new Set(files.map((file) => path.posix.dirname(file)).filter((dir) => dir !== '.'))];
   if (dirs.length) await exec(client, `mkdir -p ${dirs.map((dir) => quote(filePath(release, dir))).join(' ')}`);
-  const concurrency = config.uploadConcurrency;
-  let index = 0;
-  await Promise.all(Array.from({ length: Math.min(concurrency, files.length) }, async () => { while (index < files.length) { const file = files[index++]; await put(channel, path.join(localRoot, ...file.split('/')), filePath(release, file)); } }));
+  const totalBytes = files.reduce((sum, file) => sum + (sizes[file] ?? 0), 0);
+  let index = 0; let doneFiles = 0; let doneBytes = 0;
+  const started = Date.now();
+  // Bytes medem melhor que arquivos: um bundle de 5 MB não vale o mesmo que um .md.
+  const report = (file = '') => {
+    const elapsed = (Date.now() - started) / 1000;
+    const speed = elapsed > 0.5 ? ` · ${formatSize(doneBytes / elapsed)}/s` : '';
+    const units = totalBytes ? [doneBytes, totalBytes] : [doneFiles, files.length];
+    ui.progress(units[0], units[1], `${doneFiles}/${files.length} arquivos · ${formatSize(doneBytes)}/${formatSize(totalBytes)}${speed}${file ? ` · ${file}` : ''}`);
+  };
+  report();
+  await Promise.all(Array.from({ length: Math.min(config.uploadConcurrency, files.length) }, async () => {
+    while (index < files.length) {
+      const file = files[index++];
+      try { await put(channel, path.join(localRoot, ...file.split('/')), filePath(release, file)); }
+      catch (error) { error.message = `Falha ao enviar "${file}": ${error.message}`; throw error; }
+      doneFiles += 1; doneBytes += sizes[file] ?? 0;
+      report(file);
+    }
+  }));
 }
 async function linkShared(client, config, projectPaths, includeEnv) {
   const commands = config.sharedFiles.filter((file) => !(includeEnv && isEnvFile(file))).map((file) => {
@@ -141,7 +158,7 @@ async function ensurePersistentEnv(channel, client, config, localRoot, overwrite
   // Segredos legíveis por qualquer conta da máquina anulam o motivo de tirá-los
   // do repositório.
   await exec(client, `chmod 600 ${quote(envFile)}`);
-  console.log(exists ? `✓ .env da VPS atualizado: ${envFile}` : `✓ .env criado na VPS a partir do local: ${envFile}`);
+  ui.info(exists ? `  .env da VPS atualizado: ${envFile}` : `  .env criado na VPS a partir do local: ${envFile}`);
 }
 async function copyPreviousRelease(client, previous, release, persistentPaths) {
   try {
@@ -191,14 +208,14 @@ export async function unlock(config) {
   finally { client.end(); }
 }
 
-export async function deploy(config, { dryRun = false, includeEnv = false } = {}) {
+export async function deploy(config, { dryRun = false, includeEnv = false, force = false } = {}) {
   const id = releaseId(); const projectPaths = paths(config, id); const localRoot = path.resolve(process.cwd(), config.localPath);
-  console.log(`\nAutoDeploy V3: ${config.name}\n${config.user}@${config.host}:${config.remotePath}${dryRun ? ' | DRY RUN' : ''}\n`);
-  console.log('→ Validando SSH...');
-  const client = await connect(config);
-  let locked = false; let releaseCreated = false; let activated = false;
+  const target = `${config.user}@${config.host}:${config.remotePath}`;
+  ui.setContext({ target, release: dryRun ? undefined : id, timingKey: dryRun ? undefined : `${target}#deploy${force ? '-force' : ''}` });
+  console.log(`\nAutoDeploy V3: ${config.name}\n${target}${dryRun ? ' | DRY RUN' : ''}${force ? ' | FORCE' : ''}\n`);
+  if (force) console.log('--force: release completa a partir do código local; a release ativa não é usada como base' + (config.runtime === 'docker' ? ' e a imagem é reconstruída sem cache.\n' : '.\n'));
+  let client; let locked = false; let releaseCreated = false; let activated = false;
   try {
-    await exec(client, 'printf ok'); console.log('✓ SSH OK');
     // Com docker.envFile o arquivo de segredos mora fora das releases, e é a CLI
     // que o coloca lá a partir do .env local. Sem origem não há o que copiar, e
     // isso é melhor descobrir antes de escrever qualquer coisa no servidor.
@@ -206,106 +223,169 @@ export async function deploy(config, { dryRun = false, includeEnv = false } = {}
     if (persistentEnv && !fs.existsSync(path.join(localRoot, '.env'))) {
       throw new Error(`docker.envFile está configurado (${config.docker.envFile}), mas não existe .env em ${localRoot} para enviar.`);
     }
-    const previous = await currentRelease(client, projectPaths.current, projectPaths.releases);
-    const previousRuntime = await readRuntimeState(client, projectPaths.base);
     const nextDocker = dockerIdentity(config);
-    const legacyDocker = config.docker.previousProjectName ? {
-      projectName: config.docker.previousProjectName,
-      composeFile: config.docker.previousComposeFile ?? config.docker.composeFile ?? null,
-      envFile: config.docker.previousEnvFile ?? null,
-      requiredEnv: config.docker.previousRequiredEnv ?? []
-    } : null;
-    const previousDocker = previousRuntime?.docker ?? legacyDocker;
-    const replaceDocker = Boolean(previous && previousDocker && !sameDockerIdentity(previousDocker, nextDocker));
-    console.log('→ Gerando e comparando manifest...');
+    const remote = await ui.step('Conectando na VPS e lendo a release ativa', async () => {
+      client = await connect(config);
+      await exec(client, 'printf ok');
+      const previous = await currentRelease(client, projectPaths.current, projectPaths.releases);
+      const previousRuntime = await readRuntimeState(client, projectPaths.base);
+      const legacyDocker = config.docker.previousProjectName ? {
+        projectName: config.docker.previousProjectName,
+        composeFile: config.docker.previousComposeFile ?? config.docker.composeFile ?? null,
+        envFile: config.docker.previousEnvFile ?? null,
+        requiredEnv: config.docker.previousRequiredEnv ?? []
+      } : null;
+      const previousDocker = previousRuntime?.docker ?? legacyDocker;
+      return {
+        previous, previousDocker,
+        replaceDocker: Boolean(previous && previousDocker && !sameDockerIdentity(previousDocker, nextDocker)),
+        priorManifest: await readManifest(client, previous)
+      };
+    });
+    // --force ignora o que existe na VPS: nada de manifest anterior, nada de cópia da release ativa.
+    const { previous, previousDocker, replaceDocker } = remote;
+    const priorManifest = force ? {} : remote.priorManifest;
     // Com o .env persistente, enviar um .env dentro da release seria criar uma
     // segunda fonte da verdade para os mesmos segredos.
     const sendReleaseEnv = includeEnv && !persistentEnv;
-    const scanIgnore = sendReleaseEnv ? config.ignore.filter((item) => !isEnvFile(item)) : config.ignore;
-    const manifest = await createManifest(localRoot, scanIgnore);
-    const priorManifest = await readManifest(client, previous);
-    const diff = diffManifests(sendReleaseEnv ? priorManifest : withoutEnv(priorManifest), manifest);
+    const builds = config.afterUpload;
+    const validates = persistentEnv;
+    ui.setTotal(dryRun ? 2 : 2 + 1 + (previous ? 1 : 0) + 1 + 1 + builds.length + (validates ? 1 : 0) + (replaceDocker ? 1 : 0) + 1 + (config.healthCheck ? 1 : 0) + 1);
+
+    const { manifest, diff } = await ui.step('Comparando arquivos locais com a release ativa', async () => {
+      const scanIgnore = sendReleaseEnv ? config.ignore.filter((item) => !isEnvFile(item)) : config.ignore;
+      const manifest = await createManifest(localRoot, scanIgnore);
+      return { manifest, diff: diffManifests(sendReleaseEnv ? priorManifest : withoutEnv(priorManifest), manifest) };
+    });
     const changes = [...diff.added, ...diff.modified, ...diff.deleted];
-    if (!changes.length && !replaceDocker) { console.log('✓ Nenhuma alteração encontrada.'); return; }
+    if (!changes.length && !replaceDocker && !force) { console.log('\n✓ Nenhuma alteração encontrada.'); return; }
     console.log(`\nRelease atual: ${previous ? path.posix.basename(previous) : '(nenhuma)'}`); console.log(`Nova release: ${id}\n`); printDiff(diff, manifest);
     const uploadFiles = [...diff.added, ...diff.modified]; const uploadBytes = uploadFiles.reduce((total, file) => total + manifest[file].size, 0);
-    console.log(`\nUpload estimado: ${uploadFiles.length} arquivos, ${formatSize(uploadBytes)}`);
-    if (dryRun) { console.log('\nNenhuma alteração foi realizada.'); return; }
-    await acquireLock(client, projectPaths.base); locked = true;
-    await exec(client, `mkdir -p ${quote(projectPaths.releases)} ${quote(projectPaths.shared)} ${quote(projectPaths.release)}`); releaseCreated = true;
-    // Os diretórios persistentes nascem em shared/, do dono do deploy. Sem isso
-    // quem cria é o container, como root, e a partir daí o dono do deploy não
-    // consegue mais nem olhar o que tem dentro.
-    if (config.persistentPaths.length) {
-      await exec(client, `mkdir -p ${config.persistentPaths.map((item) => quote(`${projectPaths.shared}/${item}`)).join(' ')}`);
+    console.log(`\nUpload estimado: ${uploadFiles.length} arquivos, ${formatSize(uploadBytes)}\n`);
+    if (dryRun) { console.log('Nenhuma alteração foi realizada.'); return; }
+
+    let channel;
+    await ui.step('Preparando a nova release (lock, pastas e .env)', async () => {
+      await acquireLock(client, projectPaths.base); locked = true;
+      await exec(client, `mkdir -p ${quote(projectPaths.releases)} ${quote(projectPaths.shared)} ${quote(projectPaths.release)}`); releaseCreated = true;
+      // Os diretórios persistentes nascem em shared/, do dono do deploy. Sem isso
+      // quem cria é o container, como root, e a partir daí o dono do deploy não
+      // consegue mais nem olhar o que tem dentro.
+      if (config.persistentPaths.length) {
+        await exec(client, `mkdir -p ${config.persistentPaths.map((item) => quote(`${projectPaths.shared}/${item}`)).join(' ')}`);
+      }
+      channel = await sftp(client);
+      if (persistentEnv) await ensurePersistentEnv(channel, client, config, localRoot, includeEnv);
+    });
+    if (previous && force) ui.skip('Copiar a release anterior', '--force: release começa vazia');
+    else if (previous) {
+      await ui.step(`Copiando a release anterior (${path.posix.basename(previous)})`, async () => {
+        await copyPreviousRelease(client, previous, projectPaths.release, config.persistentPaths);
+        // A release nasce como cópia da anterior. Ao trocar o arquivo Compose,
+        // removemos a cópia antiga para que a nova release contenha somente o Compose enviado.
+        if (replaceDocker && previousDocker.composeFile && previousDocker.composeFile !== nextDocker?.composeFile) {
+          await exec(client, `rm -f -- ${quote(filePath(projectPaths.release, previousDocker.composeFile))}`);
+        }
+        // Uma release anterior pode ter .env como symlink para shared/. Ao enviar
+        // explicitamente um .env, remova apenas esse link na nova release para que
+        // o SFTP nunca escreva acidentalmente no arquivo compartilhado.
+        const envUploads = sendReleaseEnv ? uploadFiles.filter(isEnvFile) : [];
+        if (envUploads.length) await exec(client, `rm -f -- ${envUploads.map((file) => quote(filePath(projectPaths.release, file))).join(' ')}`);
+      });
     }
-    const channel = await sftp(client);
-    if (persistentEnv) await ensurePersistentEnv(channel, client, config, localRoot, includeEnv);
-    if (previous) await copyPreviousRelease(client, previous, projectPaths.release, config.persistentPaths);
-    // A release nasce como cópia da anterior. Ao trocar o arquivo Compose,
-    // removemos a cópia antiga para que a nova release contenha somente o Compose enviado.
-    if (replaceDocker && previousDocker.composeFile && previousDocker.composeFile !== nextDocker?.composeFile) {
-      await exec(client, `rm -f -- ${quote(filePath(projectPaths.release, previousDocker.composeFile))}`);
+    await ui.step(`Enviando ${uploadFiles.length} arquivos (${formatSize(uploadBytes)})`, () => uploadChanged(
+      channel, client, config, projectPaths.release, uploadFiles,
+      Object.fromEntries(uploadFiles.map((file) => [file, manifest[file].size]))
+    ));
+    await ui.step('Finalizando a release (remoções, manifest, links)', async () => {
+      if (diff.deleted.length) await exec(client, `rm -f -- ${diff.deleted.map((file) => quote(filePath(projectPaths.release, file))).join(' ')}`);
+      await write(channel, filePath(projectPaths.release, MANIFEST_FILE), JSON.stringify(manifest, null, 2));
+      await linkShared(client, config, projectPaths, sendReleaseEnv);
+    });
+    for (const command of builds) {
+      await ui.step(`Build: ${command}`, () => exec(client, `cd ${quote(projectPaths.release)} && ${command}`, { onLine: ui.output }));
     }
-    // Uma release anterior pode ter .env como symlink para shared/. Ao enviar
-    // explicitamente um .env, remova apenas esse link na nova release para que
-    // o SFTP nunca escreva acidentalmente no arquivo compartilhado.
-    const envUploads = sendReleaseEnv ? uploadFiles.filter(isEnvFile) : [];
-    if (envUploads.length) await exec(client, `rm -f -- ${envUploads.map((file) => quote(filePath(projectPaths.release, file))).join(' ')}`);
-    console.log('→ Enviando arquivos...'); await uploadChanged(channel, client, config, projectPaths.release, uploadFiles);
-    if (diff.deleted.length) await exec(client, `rm -f -- ${diff.deleted.map((file) => quote(filePath(projectPaths.release, file))).join(' ')}`);
-    await write(channel, filePath(projectPaths.release, MANIFEST_FILE), JSON.stringify(manifest, null, 2));
-    await linkShared(client, config, projectPaths, sendReleaseEnv); console.log(`✓ ${uploadFiles.length} arquivos enviados`);
-    for (const command of config.afterUpload) { console.log(`→ Build: ${command}`); await exec(client, `cd ${quote(projectPaths.release)} && ${command}`); }
-    await validateDockerRelease(client, config, projectPaths.release);
+    if (validates) await ui.step('Validando variáveis do .env e o Docker Compose', () => validateDockerRelease(client, config, projectPaths.release));
     if (replaceDocker) {
-      console.log(`→ Removendo o stack Compose anterior (${previousDocker.projectName})...`);
-      await exec(client, `cd ${quote(projectPaths.current)} && ${dockerDownCommand(previousDocker)}`);
+      await ui.step(`Removendo o stack Compose anterior (${previousDocker.projectName})`,
+        () => exec(client, `cd ${quote(projectPaths.current)} && ${dockerDownCommand(previousDocker)}`, { onLine: ui.output }));
     }
-    console.log('→ Ativando release...'); await exec(client, `ln -sfnT ${quote(projectPaths.release)} ${quote(projectPaths.current)}`); activated = true;
-    try { console.log(`→ Reiniciando ${config.runtime}...`); await exec(client, `cd ${quote(projectPaths.current)} && ${runtimeCommand(config)}`); await healthCheck(client, config, projectPaths.current); }
-    catch (error) {
+    try {
+      await ui.step(`Ativando a release e reiniciando (${config.runtime}${force && config.runtime === 'docker' ? ', build sem cache' : ''})`, async () => {
+        await exec(client, `ln -sfnT ${quote(projectPaths.release)} ${quote(projectPaths.current)}`); activated = true;
+        await exec(client, `cd ${quote(projectPaths.current)} && ${runtimeCommand(config, { noCache: force })}`, { onLine: ui.output });
+      });
+      if (config.healthCheck) {
+        await ui.step('Aguardando o health check', async () => {
+          await healthCheck(client, config, projectPaths.current, (attempt, tries, last) => {
+            ui.detail(`tentativa ${attempt}/${tries}${last ? ` — última falha: ${String(last.message).split('\n')[0].slice(0, 80)}` : ''}`);
+          });
+        });
+      }
+    } catch (error) {
       if (!previous) throw error;
-      console.error(`✗ ${error.message}\n→ Executando rollback...`);
-      await exec(client, `ln -sfnT ${quote(previous)} ${quote(projectPaths.current)}`);
-      const rollbackCommand = replaceDocker ? dockerStartCommand(previousDocker) : runtimeCommand(config);
-      await exec(client, `cd ${quote(projectPaths.current)} && ${rollbackCommand}`);
-      await healthCheck(client, config, projectPaths.current);
-      await exec(client, `rm -rf -- ${quote(assertInside(projectPaths.releases, projectPaths.release))}`);
-      throw new Error('Deploy falhou e rollback foi concluído.');
+      ui.info(ui.c.red(`\n✗ ${error.step?.label ?? 'Falha'}: ${String(error.message).split('\n')[0]}`));
+      ui.setTotal(ui.total() + 1);
+      try {
+        await ui.step('Rollback para a release anterior', async () => {
+          await exec(client, `ln -sfnT ${quote(previous)} ${quote(projectPaths.current)}`);
+          const rollbackCommand = replaceDocker ? dockerStartCommand(previousDocker) : runtimeCommand(config);
+          await exec(client, `cd ${quote(projectPaths.current)} && ${rollbackCommand}`, { onLine: ui.output });
+          await healthCheck(client, config, projectPaths.current);
+          await exec(client, `rm -rf -- ${quote(assertInside(projectPaths.releases, projectPaths.release))}`);
+        });
+      } catch (rollbackError) { rollbackError.original = error; throw rollbackError; }
+      error.rolledBack = path.posix.basename(previous);
+      throw error;
     }
-    if (nextDocker) await writeRuntimeState(channel, projectPaths.base, config);
-    else await exec(client, `rm -f -- ${quote(`${projectPaths.base}/${RUNTIME_STATE_FILE}`)}`);
-    // A release já está ativa e saudável aqui. Uma limpeza que falha — em geral
-    // por não conseguir remover arquivos de root numa release antiga — é um aviso,
-    // não um deploy falhado: apresentá-la como erro levaria você a desfazer um
-    // deploy que deu certo.
-    try { await prune(client, config, projectPaths); }
-    catch (error) { console.warn(`⚠ Deploy concluído, mas a limpeza de releases antigas falhou: ${error.message}`); }
-    console.log(`\nDeploy concluído: ${projectPaths.release}`);
+    await ui.step('Limpando releases antigas', async () => {
+      if (nextDocker) await writeRuntimeState(channel, projectPaths.base, config);
+      else await exec(client, `rm -f -- ${quote(`${projectPaths.base}/${RUNTIME_STATE_FILE}`)}`);
+      // A release já está ativa e saudável aqui. Uma limpeza que falha — em geral
+      // por não conseguir remover arquivos de root numa release antiga — é um aviso,
+      // não um deploy falhado: apresentá-la como erro levaria você a desfazer um
+      // deploy que deu certo.
+      try { await prune(client, config, projectPaths); }
+      catch (error) { ui.warn(`Deploy concluído, mas a limpeza de releases antigas falhou: ${error.message}`); }
+    });
+    const took = ui.finish();
+    console.log(`\n${ui.c.green(`✓ Deploy concluído em ${ui.duration(took)}`)}: ${projectPaths.release}`);
   } catch (error) {
     // Falhou antes de ativar: a release meio montada não serve para nada e só ocupa disco.
-    if (releaseCreated && !activated) {
+    if (client && releaseCreated && !activated) {
       await exec(client, `rm -rf -- ${quote(assertInside(`${config.remotePath}/releases`, `${config.remotePath}/releases/${id}`))}`).catch(() => {});
-      console.error('→ Release incompleta removida; a versão ativa não foi tocada.');
+      ui.info('→ Release incompleta removida; a versão ativa não foi tocada.');
     }
     throw error;
   } finally {
-    if (locked) await exec(client, `rmdir ${quote(`${config.remotePath}/${LOCK_DIR}`)}`).catch(() => {});
-    client.end();
+    if (client) {
+      if (locked) await exec(client, `rmdir ${quote(`${config.remotePath}/${LOCK_DIR}`)}`).catch(() => {});
+      client.end();
+    }
   }
 }
 
 export async function restart(config) {
   const projectPaths = paths(config, 'restart');
-  console.log(`\nReiniciando ${config.name}\n${config.user}@${config.host}:${config.remotePath}\n`);
-  const client = await connect(config);
+  const target = `${config.user}@${config.host}:${config.remotePath}`;
+  ui.setContext({ target, timingKey: `${target}#restart` });
+  console.log(`\nReiniciando ${config.name}\n${target}\n`);
+  ui.setTotal(config.healthCheck ? 3 : 2);
+  let client;
   try {
-    await exec(client, 'printf ok');
-    const active = await currentRelease(client, projectPaths.current, projectPaths.releases);
-    if (!active) throw new Error('Nenhuma release ativa encontrada para reiniciar.');
-    await exec(client, `cd ${quote(projectPaths.current)} && ${restartCommand(config)}`);
-    await healthCheck(client, config, projectPaths.current);
-    console.log(`✓ ${config.runtime} reiniciado com sucesso.`);
-  } finally { client.end(); }
+    const active = await ui.step('Conectando na VPS', async () => {
+      client = await connect(config);
+      const active = await currentRelease(client, projectPaths.current, projectPaths.releases);
+      if (!active) throw new Error('Nenhuma release ativa encontrada para reiniciar.');
+      return active;
+    });
+    ui.setContext({ release: path.posix.basename(active) });
+    await ui.step(`Reiniciando (${config.runtime})`, () => exec(client, `cd ${quote(projectPaths.current)} && ${restartCommand(config)}`, { onLine: ui.output }));
+    if (config.healthCheck) {
+      await ui.step('Aguardando o health check', () => healthCheck(client, config, projectPaths.current,
+        (attempt, tries) => ui.detail(`tentativa ${attempt}/${tries}`)));
+    }
+    const took = ui.finish();
+    console.log(`\n${ui.c.green(`✓ ${config.runtime} reiniciado com sucesso em ${ui.duration(took)}.`)}`);
+  } finally { client?.end(); }
 }

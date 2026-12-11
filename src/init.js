@@ -86,7 +86,7 @@ export async function init(cwd, flags) {
     } else {
       console.log(`• ${SKILL_FILE} já existe; mantido (use --force para recriar)`);
     }
-    const added = ensureGitignore(cwd, ['deploy.config.json']);
+    const added = ensureGitignore(cwd, ['deploy.config.json', '.autodeploy-last.log']);
     if (added.length) console.log(`✓ .gitignore: ${added.join(', ')}`);
 
     console.log('\nPróximos passos:\n  autodeploy doctor           # confere a VPS\n  autodeploy deploy --dry-run # mostra o que seria enviado\n  autodeploy deploy');

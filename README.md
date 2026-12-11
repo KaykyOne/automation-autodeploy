@@ -25,12 +25,14 @@ Na VPS continuam necessários `curl` para health checks e PM2 ou Docker Compose 
 | --- | --- |
 | `init` | Cria config + `AUTODEPLOY.md` (`--force` recria; `--host --user --port --health --yes` para não-interativo) |
 | `doctor` | Verifica a VPS antes do deploy |
-| `deploy [--dry-run] [--yes] [--include-env]` | Deploy incremental com rollback automático |
+| `deploy [--dry-run] [--yes] [--include-env] [--force]` | Deploy incremental com rollback automático. `--force` cria uma release completa do zero (veja abaixo) |
 | `status` / `logs [-f] [--tail N]` | Estado e logs da aplicação |
 | `restart` | Reinicia a release ativa |
 | `releases` / `rollback [id]` | Lista releases / volta para a anterior |
 | `unlock` | Libera o lock de um deploy interrompido |
 | `server add <nome>` / `server list` | Perfis de servidor reutilizáveis |
+
+**`deploy --force`**: cria uma release com todo o código local, mesmo sem alterações. Não lê o manifest nem copia a release ativa (a nova nasce vazia, só com o que existe localmente); os `persistentPaths` e o `shared/` continuam intactos. Se você escolher enviar o `.env` (`--include-env`, `envPolicy: "overwrite"` ou resposta `s`), o local substitui o da VPS mesmo sem diferença. Serve para recuperar de uma release com lixo ou divergente. O rollback automático continua valendo. No Docker, o `--force` também reconstrói a imagem **sem cache** (`docker compose build --no-cache`) nessa execução; `docker.force: true` faz o mesmo em todos os deploys.
 
 `--yes` nunca pergunta nada e nunca envia `.env` por conta própria (use `--include-env` ou `envPolicy`).
 
